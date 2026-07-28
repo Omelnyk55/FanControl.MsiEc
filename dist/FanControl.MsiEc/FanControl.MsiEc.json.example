@@ -2,15 +2,42 @@
   // Rename this file to FanControl.MsiEc.json (keep it next to the plugin dll)
   // if you need to change anything. Defaults shown below.
 
+  // EC sensor polling. Every poll is traffic on a bus shared with the Windows
+  // ACPI driver, so less is safer:
+  //   "slow"   - default, poll temperature/RPM every 30 s. Recommended: the
+  //              traffic is negligible and FanControl keeps its RPM readout.
+  //   "normal" - every 5 s (closest to classic behavior).
+  //   "off"    - no EC sensors at all; the plugin only writes fan speed.
+  //              Before choosing this, remove every reference to the plugin's
+  //              sensors from FanControl (curve temp source, control pairing,
+  //              tray icons) — otherwise FanControl reports missing sensors
+  //              and refuses to refresh.
+  //
+  // Whatever you pick, prefer a LibreHardwareMonitor CPU temperature as your
+  // fan curve source: it comes from CPU MSRs, costs no EC traffic at all.
+  "ecSensors": "slow",
+
   // Opt-in for EC firmware families not in the built-in verified list.
   // Example: ["1552EMS1"]. Only add yours if you are confident your MSI
   // laptop uses the standard MSI EC register layout.
   "additionalFirmwarePrefixes": [],
 
-  // GPU fan sensors/control: "auto" = detect at startup, "on", "off".
+  // GPU fan sensors/control: "auto" = detect at startup (needs EC reads, so it
+  // is skipped when ecSensors is "off"), "on", "off".
   "gpuFan": "auto",
 
-  // Engage MSI Cooler Boost (instant max fan, bypasses the EC's slow ~1%/s
-  // ramp) when a control is asked for at least this duty %. 1..100; 0 = off.
-  "coolerBoostAtDuty": 100
+  // Engage MSI Cooler Boost (instant max fan, bypassing the EC's slow ~1 %/s
+  // ramp) when a control is asked for at least this duty %. 1..100.
+  // 0 (default) disables it: boost is an extra write to a shared EC register.
+  // Prefer 100 over lower values: a threshold your curve crosses often makes
+  // boost switch back and forth (it is released 10 % below the threshold, at
+  // most once a minute, and never within 3 minutes of engaging).
+  "coolerBoostAtDuty": 0,
+
+  // Fan duty is rounded to this step before writing (1..25). Bigger steps mean
+  // fewer EC writes; the EC ramps ~1 %/s anyway, so 5 % is inaudible.
+  "dutyStep": 5,
+
+  // Minimum seconds between fan-speed writes (0..120).
+  "minWriteIntervalSeconds": 10
 }

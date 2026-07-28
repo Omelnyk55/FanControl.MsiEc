@@ -20,12 +20,27 @@ via the config file (see below).
 
 That's it. You get:
 
-- **CPU (MSI EC)** temperature sensor,
-- **CPU Fan (MSI EC)** RPM sensor (plus GPU ones on dual-fan models),
-- **CPU Fan (MSI EC)** control — already paired with its RPM sensor, ready for
-  a curve or the calibration assistant.
+- **CPU Fan (MSI EC)** control — ready for a curve or the calibration assistant,
+- **CPU (MSI EC)** temperature and **CPU Fan (MSI EC)** RPM sensors (polled
+  slowly; disable them with `"ecSensors": "off"`), plus GPU ones on dual-fan
+  models.
 
-Sensor values update at FanControl's normal cycle; controls accept 0–100 %.
+Controls accept 0–100 %.
+
+### Recommended setup: keep temperatures off the EC
+
+The plugin's job is writing fan speed; for *reading* temperature there is a
+better source. Point your fan curve at a **LibreHardwareMonitor CPU
+temperature** (FanControl ships with it — "CPU Package", "Core Average", …).
+Those come from the CPU's own MSRs, a completely different bus, so they update
+instantly and cost zero EC traffic. That single change removes the most
+frequent EC access; the default `"ecSensors": "slow"` then costs only 4 bytes
+per 30 s and keeps the RPM readout.
+
+If you want literally zero steady-state EC traffic, set `"ecSensors": "off"` —
+but first remove every reference to the plugin's sensors from FanControl
+(curve temperature source, control pairing, tray icons). FanControl validates
+saved sensor references on startup and refuses to refresh when they disappear.
 
 ## Safety design
 
@@ -65,6 +80,29 @@ Sensor values update at FanControl's normal cycle; controls accept 0–100 %.
   then gently re-asserts control. All boost-register writes are absolute
   values from a known-good startup snapshot — never read-modify-write — and
   boost toggles at most once a minute with a wide 10 % hysteresis.
+- **Boot- and resume-aware startup** (v1.5): FanControl re-creates plugin
+  objects (the plugin lives in `FanControl.Service`, which reloads them e.g.
+  when the UI reconnects after resume), so a fresh instance used to repeat the
+  whole startup read burst — right after a resume, the worst possible moment.
+  The "stay off the EC bus" deadline, the verified firmware string and the GPU
+  detection result are now process-wide: a re-created instance re-identifies
+  the machine without a single EC read, and the factory snapshot waits out the
+  first minute after boot and 45 s after resume before it is taken.
+- **Minimal contact** (v1.4): requested duty is quantized (default 5 %) and
+  rate-limited (default one write per 10 s), only the table bytes that actually
+  changed are written, the fan-mode register is re-checked every 5 minutes
+  instead of every minute, Cooler Boost is off by default, and with
+  `"ecSensors": "off"` a steady fan speed means **zero** EC transactions.
+
+### EC traffic budget (defaults, single-fan laptop)
+
+| Situation | EC bytes |
+|-----------|----------|
+| Startup (firmware check + factory snapshot) | ~20 reads, once |
+| Steady state, `ecSensors: "off"` | none |
+| Steady state, `ecSensors: "slow"` | 4 reads / 30 s |
+| Fan speed change | ≤5 writes + 1 read, at most once per 10 s |
+| Fan-mode re-check while controlling | 1 read / 5 min |
 
 ## Configuration (optional)
 

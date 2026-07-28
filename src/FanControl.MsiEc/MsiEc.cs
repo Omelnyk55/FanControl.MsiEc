@@ -37,13 +37,6 @@ internal sealed class MsiEc(AcpiEcIo ec)
 
     public readonly record struct FanStatus(float Temp, float Percent, float Rpm);
 
-    /// <summary>
-    /// CoolerBoostBase is the boost register's non-boost bits captured while the
-    /// EC was healthy — all later boost writes are absolute values derived from
-    /// it, never read-modify-write of a live (possibly corrupted) read.
-    /// </summary>
-    public sealed record Snapshot(byte FanMode, byte[] CpuCurve, byte[] GpuCurve, byte CoolerBoostBase);
-
     public string ReadFirmwareVersion()
     {
         var addresses = new byte[FwVersionLength];
@@ -65,10 +58,7 @@ internal sealed class MsiEc(AcpiEcIo ec)
 
     public byte ReadFanMode() => ec.ReadByte(RegFanMode);
 
-    public Snapshot CaptureSnapshot() =>
-        new(ReadFanMode(), ReadCurve(Cpu), ReadCurve(Gpu), (byte)(ec.ReadByte(RegCoolerBoost) & ~CoolerBoostBit));
-
-    private byte[] ReadCurve(FanRegs fan)
+    public byte[] ReadCurve(FanRegs fan)
     {
         var addresses = new byte[CurvePoints];
         for (var i = 0; i < CurvePoints; i++)
@@ -76,35 +66,57 @@ internal sealed class MsiEc(AcpiEcIo ec)
         return ec.ReadBytes(addresses);
     }
 
+    /// <summary>Boost register's non-boost bits — captured once while healthy.</summary>
+    public byte ReadCoolerBoostBase() => (byte)(ec.ReadByte(RegCoolerBoost) & ~CoolerBoostBit);
+
+    public bool ReadCoolerBoost() => (ec.ReadByte(RegCoolerBoost) & CoolerBoostBit) != 0;
+
+    public void SetFanMode(byte mode) => ec.WriteBytes([(RegFanMode, mode)], verify: true);
+
     /// <summary>
-    /// Direct fan control: switches the EC to advanced mode and writes a flat
-    /// curve so the requested duty applies at any temperature, except the two
-    /// hottest bands which keep their safety floors. Routine writes are not
-    /// individually verified — a single canary read-back catches a dropped
-    /// batch at a fraction of the EC traffic.
+    /// The flat duty table the EC needs for a requested speed: the value applies
+    /// across every temperature band except the two hottest, which keep their
+    /// safety floors.
     /// </summary>
-    public void ApplyFlatSpeed(FanRegs fan, int percent)
+    public static byte[] BuildFlatTable(int percent)
     {
         var duty = (byte)Math.Clamp(percent, 0, 100);
-
-        if (ReadFanMode() != FanModeAdvanced)
-            ec.WriteBytes([(RegFanMode, FanModeAdvanced)], verify: true);
-
-        var writes = new List<(byte, byte)>(CurvePoints);
+        var table = new byte[CurvePoints];
         for (var i = 0; i < HotBandIndex; i++)
-            writes.Add(((byte)(fan.CurveBase + i), duty));
-        writes.Add(((byte)(fan.CurveBase + HotBandIndex), Math.Max(duty, (byte)HotBandMinDuty)));
-        writes.Add(((byte)(fan.CurveBase + MaxBandIndex), (byte)100));
+            table[i] = duty;
+        table[HotBandIndex] = Math.Max(duty, (byte)HotBandMinDuty);
+        table[MaxBandIndex] = 100;
+        return table;
+    }
 
-        // A canary mismatch can be a transient collision — retry once before
-        // declaring the write failed.
+    /// <summary>
+    /// Writes only the table bytes that differ from what was written last time
+    /// (a flat-curve change usually touches 5 of 7 registers, and repeats touch
+    /// none). Returns the number of bytes actually written.
+    /// </summary>
+    public int WriteCurveDelta(FanRegs fan, byte[] desired, byte[]? last)
+    {
+        var writes = new List<(byte Address, byte Value)>(CurvePoints);
+        for (var i = 0; i < CurvePoints; i++)
+        {
+            if (last is null || last[i] != desired[i])
+                writes.Add(((byte)(fan.CurveBase + i), desired[i]));
+        }
+
+        if (writes.Count == 0)
+            return 0;
+
         for (var attempt = 0; ; attempt++)
         {
             ec.WriteBytes(writes);
-            if (ec.ReadByte(fan.CurveBase) == duty)
-                return;
+
+            // One canary read-back instead of verifying every byte: a dropped
+            // batch shows up here at a fraction of the EC traffic.
+            var (address, value) = writes[0];
+            if (ec.ReadByte(address) == value)
+                return writes.Count;
             if (attempt >= 1)
-                throw new IOException($"EC did not accept curve write @0x{fan.CurveBase:X2}");
+                throw new IOException($"EC did not accept curve write @0x{address:X2}");
             Thread.Sleep(100);
         }
     }
@@ -118,18 +130,11 @@ internal sealed class MsiEc(AcpiEcIo ec)
         ec.WriteBytes(writes, verify: true);
     }
 
-    public void RestoreMode(byte mode) => ec.WriteBytes([(RegFanMode, mode)], verify: true);
-
-    public bool ReadCoolerBoost() => (ec.ReadByte(RegCoolerBoost) & CoolerBoostBit) != 0;
-
     /// <summary>
-    /// Writes an absolute boost register value composed from the snapshot's
-    /// known-good base bits. Never read-modify-write: a corrupted live read
+    /// Writes an absolute boost register value composed from the known-good base
+    /// bits captured at startup. Never read-modify-write: a corrupted live read
     /// must not be amplified into a corrupted write.
     /// </summary>
-    public void SetCoolerBoost(bool on, byte baseBits)
-    {
-        var value = (byte)(on ? baseBits | CoolerBoostBit : baseBits);
-        ec.WriteBytes([(RegCoolerBoost, value)]);
-    }
+    public void SetCoolerBoost(bool on, byte baseBits) =>
+        ec.WriteBytes([(RegCoolerBoost, (byte)(on ? baseBits | CoolerBoostBit : baseBits))]);
 }

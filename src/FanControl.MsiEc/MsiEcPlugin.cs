@@ -1,41 +1,59 @@
+using System.Runtime.InteropServices;
 using FanControl.Plugins;
 
 namespace FanControl.MsiEc;
 
+/// <summary>
+/// Minimal-contact MSI EC fan control.
+///
+/// The Windows ACPI driver owns the same EC and cannot be locked out, so every
+/// transaction we make is a chance to collide with the kernel's battery and
+/// thermal traffic. This plugin therefore treats EC access as a scarce
+/// resource: temperatures for fan curves are expected to come from
+/// LibreHardwareMonitor (CPU MSRs — a different bus entirely), and the EC is
+/// touched only to write a fan speed that actually changed, plus an optional
+/// slow sensor poll.
+/// </summary>
 public class MsiEcPlugin : IPlugin2
 {
     /// <summary>EC firmware families verified to use the standard MSI register layout.</summary>
     private static readonly string[] KnownGoodFirmwarePrefixes = ["14B3EMS1"];
 
-    // EC traffic discipline: the Windows ACPI driver shares the EC with us and
-    // cannot be locked out, so every transaction we skip is a collision that
-    // cannot happen. Sensors are polled every 5th cycle, duty writes within
-    // ±2 % are coalesced, the mode check runs once a minute, and on repeated
-    // failures we back off entirely.
-    private const int PollEveryNUpdates = 5;
-    private const int ModeCheckEveryNUpdates = 60;
-    private const int WriteCoalesceDelta = 3;
-    private const int WriteCoalesceMs = 2000;
+    private const int ModeCheckSeconds = 300;
     private const int FailuresBeforeGivingUp = 5;
     private const int FailuresBeforeBackoff = 3;
-    private const int BackoffInitialMs = 10_000;
-    private const int BackoffMaxMs = 60_000;
+    private const int BackoffInitialMs = 15_000;
+    private const int BackoffMaxMs = 120_000;
 
-    // Cooler Boost anti-flapping: wide hysteresis plus a minimum interval
-    // between toggles (each toggle is an EC write to a shared register).
+    // Cooler Boost anti-flapping (only relevant when the user enables boost).
     private const int BoostOffHysteresis = 10;
     private const int BoostMinToggleMs = 60_000;
+    private const int BoostMinOnMs = 180_000;
 
-    // Sleep/resume is when the kernel talks to the EC the most. An update gap
-    // longer than WakeGapSeconds means the process (or machine) was suspended —
-    // stay off the bus for the grace period, then gently re-assert control.
+    // Sleep/resume is when the kernel talks to the EC the most.
     private const int WakeGapSeconds = 10;
     private const int WakeGraceSeconds = 45;
+    private const int ResumeDetectToleranceMs = 5_000;
 
-    // EC health: repeated anomalies (failed/rejected writes, timeouts,
-    // implausible readings) within the window suspend ALL writes for a long
-    // cool-down. The fan keeps its last duty; the EC-side thermal failsafe
-    // bands still protect against overheating.
+    // Boot is the other high-contention moment: firmware and the ACPI driver
+    // enumerate the EC while the service (and this plugin) is already starting.
+    private const int BootGraceMs = 60_000;
+
+    // Process-wide state. FanControl re-creates the plugin object (e.g. after
+    // resume, when the UI reconnects to the service), so a fresh instance must
+    // inherit what the previous one learned — otherwise every re-init repeats
+    // the full startup burst at the worst possible moment.
+    private static readonly object s_processLock = new();
+    private static DateTime s_ecQuietUntilUtc = DateTime.MinValue;
+    private static string? s_verifiedFirmware;
+    private static bool? s_gpuPresent;
+    private static long s_lastSleptMs = -1;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryUnbiasedInterruptTime(out ulong unbiasedTime);
+
+    // EC health: repeated anomalies suspend ALL writes for a long cool-down.
     private const int AnomalyWindowMs = 600_000;
     private const int AnomalySuspendThreshold = 2;
     private const int WriteSuspendMs = 900_000;
@@ -49,24 +67,29 @@ public class MsiEcPlugin : IPlugin2
 
     private AcpiEcIo? _ec;
     private MsiEc? _msi;
-    private MsiEc.Snapshot? _snapshot;
     private bool _compatible;
     private string _firmware = "";
 
+    private PluginConfig _config = new();
     private Channel? _cpu;
     private Channel? _gpu;
 
-    private int _boostAtDuty = 100; // 1..100 enables Cooler Boost; else disabled
+    private byte _factoryFanMode = MsiEc.FanModeAuto;
+    private byte? _boostBase;
     private bool _boostActive;
     private DateTime _lastBoostToggleUtc = DateTime.MinValue;
 
-    private long _updateCounter;
-    private int _consecutiveFailures;
-    private int _backoffMs = BackoffInitialMs;
+    private bool _modeKnownAdvanced;
+    private bool _snapshotPending;
+    private DateTime _lastModeCheckUtc = DateTime.MinValue;
+    private DateTime _lastSensorPollUtc = DateTime.MinValue;
+    private DateTime _lastUpdateUtc = DateTime.MinValue;
     private DateTime _suspendedUntilUtc = DateTime.MinValue;
     private DateTime _writesSuspendedUntilUtc = DateTime.MinValue;
-    private DateTime _lastUpdateUtc = DateTime.MinValue;
     private bool _wakeReassertPending;
+
+    private int _consecutiveFailures;
+    private int _backoffMs = BackoffInitialMs;
     private readonly List<DateTime> _recentAnomalies = [];
 
     public MsiEcPlugin(IPluginLogger logger, IPluginDialog dialog)
@@ -84,40 +107,72 @@ public class MsiEcPlugin : IPlugin2
             if (_ec is not null)
                 return;
 
-            var config = PluginConfig.Load(Log);
+            _config = PluginConfig.Load(Log);
             try
             {
+                var quietUntil = RefreshQuietWindow();
+
                 _ec = new AcpiEcIo();
                 _msi = new MsiEc(_ec);
-                _firmware = _msi.ReadFirmwareVersion();
 
-                var supported = KnownGoodFirmwarePrefixes
-                    .Concat(config.AdditionalFirmwarePrefixes)
-                    .Any(p => !string.IsNullOrWhiteSpace(p) && _firmware.StartsWith(p.Trim(), StringComparison.OrdinalIgnoreCase));
-
-                Log($"EC firmware '{_firmware}', PawnIOLib {FormatVersion(_ec.LibVersion)}, supported: {supported}");
-
-                if (!supported)
+                // A verified firmware string is process-wide knowledge: re-checking
+                // it on every re-init would mean 12 EC reads right after resume,
+                // exactly when the kernel is busiest with the same controller.
+                if (s_verifiedFirmware is string cached)
                 {
-                    _ = _dialog?.ShowMessageDialog(
-                        $"FanControl.MsiEc: EC firmware '{_firmware}' is not in the verified list yet, " +
-                        "so the plugin disabled itself to avoid writing to an unknown EC.\n\n" +
-                        "If you are sure your MSI laptop uses the standard EC layout, create " +
-                        $"\"{PluginConfig.ConfigPath}\" with:\n" +
-                        "{ \"additionalFirmwarePrefixes\": [\"" + (_firmware.Length >= 8 ? _firmware[..8] : _firmware) + "\"] }\n\n" +
-                        "Please also report your model so it can be added to the verified list.");
-                    DisposeEc();
-                    return;
+                    _firmware = cached;
+                    _compatible = true;
+                    Log($"Reusing verified EC firmware '{cached}' (no EC access needed to re-identify)");
+                }
+                else
+                {
+                    _firmware = _msi.ReadFirmwareVersion();
+                    var supported = KnownGoodFirmwarePrefixes
+                        .Concat(_config.AdditionalFirmwarePrefixes)
+                        .Any(p => !string.IsNullOrWhiteSpace(p) && _firmware.StartsWith(p.Trim(), StringComparison.OrdinalIgnoreCase));
+
+                    Log($"EC firmware '{_firmware}', PawnIOLib {FormatVersion(_ec.LibVersion)}, supported: {supported}");
+
+                    if (!supported)
+                    {
+                        _ = _dialog?.ShowMessageDialog(
+                            $"FanControl.MsiEc: EC firmware '{_firmware}' is not in the verified list yet, " +
+                            "so the plugin disabled itself to avoid writing to an unknown EC.\n\n" +
+                            "If you are sure your MSI laptop uses the standard EC layout, create " +
+                            $"\"{PluginConfig.ConfigPath}\" with:\n" +
+                            "{ \"additionalFirmwarePrefixes\": [\"" + (_firmware.Length >= 8 ? _firmware[..8] : _firmware) + "\"] }\n\n" +
+                            "Please also report your model so it can be added to the verified list.");
+                        DisposeEc();
+                        return;
+                    }
+
+                    _compatible = true;
+                    lock (s_processLock)
+                        s_verifiedFirmware = _firmware;
                 }
 
-                _compatible = true;
-                _boostAtDuty = config.CoolerBoostAtDuty;
-                _snapshot = _msi.CaptureSnapshot();
-                Log($"Factory curves CPU [{string.Join(",", _snapshot.CpuCurve)}], GPU [{string.Join(",", _snapshot.GpuCurve)}], mode 0x{_snapshot.FanMode:X2}, boost base 0x{_snapshot.CoolerBoostBase:X2}");
-
                 _cpu = new Channel(MsiEc.Cpu, "CPU");
-                _gpu = DetectGpuChannel(config);
-                Log(_gpu is null ? "GPU fan: not present / disabled" : "GPU fan: enabled");
+                _gpu = DetectGpuChannel(quietUntil);
+
+                // The factory snapshot is a bulk read, so it waits out any boot or
+                // resume grace period. Until it exists the plugin writes nothing
+                // and the fan simply follows MSI's own curve.
+                if (DateTime.UtcNow < quietUntil)
+                {
+                    _snapshotPending = true;
+                    _suspendedUntilUtc = quietUntil;
+                    Log($"Boot/resume in progress — deferring the factory snapshot for {(quietUntil - DateTime.UtcNow).TotalSeconds:F0}s to stay off the EC bus");
+                }
+                else
+                {
+                    CaptureFactorySnapshot();
+                }
+
+                if (!_config.EcSensorsEnabled)
+                    Log("EC sensors disabled — use a LibreHardwareMonitor CPU temperature as the curve source; " +
+                        "the plugin will only write fan speed. Note: FanControl reports \"missing sensors\" if a " +
+                        "saved config still references MsiEc/*/Temp or MsiEc/*/FanRpm — clear those references " +
+                        "(curve source, control pairing, tray icons) or set ecSensors back to \"slow\".");
             }
             catch (DllNotFoundException)
             {
@@ -136,19 +191,97 @@ public class MsiEcPlugin : IPlugin2
         }
     }
 
-    private Channel? DetectGpuChannel(PluginConfig config)
+    private Channel? DetectGpuChannel(DateTime quietUntil)
     {
-        switch (config.GpuFan.Trim().ToLowerInvariant())
+        switch (_config.GpuFan.Trim().ToLowerInvariant())
         {
             case "off":
                 return null;
             case "on":
                 return new Channel(MsiEc.Gpu, "GPU");
-            default: // auto: present if the EC reports any GPU activity at startup
+            default:
+                // Auto-detection costs EC reads; with sensors off the caller has
+                // opted into minimal contact, so require an explicit "on".
+                if (!_config.EcSensorsEnabled)
+                    return null;
+                lock (s_processLock)
+                {
+                    if (s_gpuPresent is bool known)
+                        return known ? new Channel(MsiEc.Gpu, "GPU") : null;
+                }
+
+                if (DateTime.UtcNow < quietUntil)
+                    return null; // never probe during boot/resume; decided on a later start
+
                 var status = _msi!.ReadStatus(MsiEc.Gpu);
-                return status.Temp > 0 || status.Rpm > 0 || status.Percent > 0
-                    ? new Channel(MsiEc.Gpu, "GPU")
-                    : null;
+                var present = status.Temp > 0 || status.Rpm > 0 || status.Percent > 0;
+                lock (s_processLock)
+                    s_gpuPresent = present;
+                return present ? new Channel(MsiEc.Gpu, "GPU") : null;
+        }
+    }
+
+    /// <summary>Reads the factory fan configuration that Reset/Close restore.</summary>
+    private void CaptureFactorySnapshot()
+    {
+        _factoryFanMode = _msi!.ReadFanMode();
+        _modeKnownAdvanced = _factoryFanMode == MsiEc.FanModeAdvanced;
+        _cpu!.FactoryCurve = _msi.ReadCurve(MsiEc.Cpu);
+        if (_gpu is not null)
+            _gpu.FactoryCurve = _msi.ReadCurve(MsiEc.Gpu);
+        if (_config.CoolerBoostAtDuty is >= 1 and <= 100)
+            _boostBase = _msi.ReadCoolerBoostBase();
+
+        _snapshotPending = false;
+        Log($"Factory CPU curve [{string.Join(",", _cpu.FactoryCurve!)}], mode 0x{_factoryFanMode:X2}" +
+            (_gpu?.FactoryCurve is null ? "" : $", GPU curve [{string.Join(",", _gpu.FactoryCurve)}]") +
+            (_boostBase is null ? ", Cooler Boost disabled" : $", boost base 0x{_boostBase:X2}"));
+    }
+
+    /// <summary>
+    /// Detects the two moments when the kernel hammers the EC — early boot and
+    /// resume from sleep — and publishes a process-wide "stay off the bus"
+    /// deadline that survives the plugin object being re-created.
+    /// Resume detection compares wall-clock uptime (which includes sleep) with
+    /// unbiased interrupt time (which does not): a jump in the difference means
+    /// the machine has just woken up.
+    /// </summary>
+    private DateTime RefreshQuietWindow()
+    {
+        var now = DateTime.UtcNow;
+        lock (s_processLock)
+        {
+            if (QueryUnbiasedInterruptTime(out var unbiased))
+            {
+                var sleptMs = Environment.TickCount64 - (long)(unbiased / 10_000);
+                if (s_lastSleptMs >= 0 && sleptMs - s_lastSleptMs > ResumeDetectToleranceMs)
+                {
+                    var quiet = now.AddSeconds(WakeGraceSeconds);
+                    if (quiet > s_ecQuietUntilUtc)
+                        s_ecQuietUntilUtc = quiet;
+                }
+
+                s_lastSleptMs = sleptMs;
+            }
+
+            var sinceBootMs = Environment.TickCount64;
+            if (sinceBootMs < BootGraceMs)
+            {
+                var quiet = now.AddMilliseconds(BootGraceMs - sinceBootMs);
+                if (quiet > s_ecQuietUntilUtc)
+                    s_ecQuietUntilUtc = quiet;
+            }
+
+            return s_ecQuietUntilUtc;
+        }
+    }
+
+    private static void PublishQuietWindow(DateTime until)
+    {
+        lock (s_processLock)
+        {
+            if (until > s_ecQuietUntilUtc)
+                s_ecQuietUntilUtc = until;
         }
     }
 
@@ -161,11 +294,18 @@ public class MsiEcPlugin : IPlugin2
 
             foreach (var channel in ActiveChannels())
             {
-                container.TempSensors.Add(new DelegateSensor(
-                    $"MsiEc/{channel.Regs.Key}/Temp", $"{channel.Name} (MSI EC)", () => Locked(() => channel.Temp)));
-                container.FanSensors.Add(new DelegateSensor(
-                    $"MsiEc/{channel.Regs.Key}/FanRpm", $"{channel.Name} Fan (MSI EC)", () => Locked(() => channel.Rpm)));
-                container.ControlSensors.Add(new FanControlSensor(this, channel));
+                if (_config.EcSensorsEnabled)
+                {
+                    container.TempSensors.Add(new DelegateSensor(
+                        $"MsiEc/{channel.Regs.Key}/Temp", $"{channel.Name} (MSI EC)", () => Locked(() => channel.Temp)));
+                    container.FanSensors.Add(new DelegateSensor(
+                        $"MsiEc/{channel.Regs.Key}/FanRpm", $"{channel.Name} Fan (MSI EC)", () => Locked(() => channel.Rpm)));
+                    container.ControlSensors.Add(new PairedFanControlSensor(this, channel));
+                }
+                else
+                {
+                    container.ControlSensors.Add(new FanControlSensor(this, channel));
+                }
             }
         }
     }
@@ -182,16 +322,20 @@ public class MsiEcPlugin : IPlugin2
             {
                 Log($"Update gap of {(now - _lastUpdateUtc).TotalSeconds:F0}s (sleep/resume?) — staying off the EC bus for {WakeGraceSeconds}s");
                 _suspendedUntilUtc = now.AddSeconds(WakeGraceSeconds);
+                PublishQuietWindow(_suspendedUntilUtc); // a re-created plugin instance must inherit this
                 _wakeReassertPending = true;
+                _modeKnownAdvanced = false;
             }
 
             _lastUpdateUtc = now;
             if (now < _suspendedUntilUtc)
                 return;
 
-            _updateCounter++;
             try
             {
+                if (_snapshotPending)
+                    CaptureFactorySnapshot();
+
                 if (_wakeReassertPending)
                 {
                     _wakeReassertPending = false;
@@ -202,32 +346,22 @@ public class MsiEcPlugin : IPlugin2
                 {
                     foreach (var channel in ActiveChannels())
                     {
-                        if (channel.PendingDuty is int pending && pending != channel.LastApplied && IsWriteEligible(channel, pending))
+                        if (!_snapshotPending && channel.PendingDuty is int pending && IsWriteDue(channel, pending))
                             ApplyDuty(channel, pending);
                     }
                 }
 
-                if (_updateCounter % PollEveryNUpdates == 0)
-                    PollSensors();
-
-                if (AnyControlActive() && _updateCounter % ModeCheckEveryNUpdates == 0 && now >= _writesSuspendedUntilUtc)
+                if (_config.EcSensorsEnabled && (now - _lastSensorPollUtc).TotalSeconds >= _config.SensorIntervalSeconds)
                 {
-                    if (_msi.ReadFanMode() != MsiEc.FanModeAdvanced)
-                    {
-                        Log("Fan mode drifted back to auto, re-applying manual duty");
-                        foreach (var channel in ActiveChannels())
-                        {
-                            if (channel.ControlActive && channel.LastApplied is int duty)
-                                _msi.ApplyFlatSpeed(channel.Regs, duty);
-                        }
-                    }
+                    _lastSensorPollUtc = now;
+                    PollSensors();
+                }
 
-                    if (_boostActive && _snapshot is not null && !_msi.ReadCoolerBoost())
-                    {
-                        Log("Cooler Boost drifted off, re-engaging");
-                        _msi.SetCoolerBoost(true, _snapshot.CoolerBoostBase);
-                        _lastBoostToggleUtc = now;
-                    }
+                if (AnyControlActive() && now >= _writesSuspendedUntilUtc
+                    && (now - _lastModeCheckUtc).TotalSeconds >= ModeCheckSeconds)
+                {
+                    _lastModeCheckUtc = now;
+                    VerifyModeStillOurs();
                 }
 
                 _consecutiveFailures = 0;
@@ -264,24 +398,42 @@ public class MsiEcPlugin : IPlugin2
         }
     }
 
+    /// <summary>
+    /// The EC can fall back to auto mode on its own (seen after resume). Checked
+    /// rarely — a wrong mode only means the fan follows MSI's own curve, which
+    /// is safe, so this does not need to be caught quickly.
+    /// </summary>
+    private void VerifyModeStillOurs()
+    {
+        if (_msi!.ReadFanMode() == MsiEc.FanModeAdvanced)
+        {
+            _modeKnownAdvanced = true;
+            return;
+        }
+
+        Log("Fan mode drifted back to auto, re-applying manual duty");
+        _modeKnownAdvanced = false;
+        foreach (var channel in ActiveChannels())
+        {
+            if (channel.ControlActive && channel.LastApplied is int duty)
+            {
+                channel.LastWrittenCurve = null; // force a full table rewrite
+                ApplyDuty(channel, duty);
+            }
+        }
+    }
+
     private void ReassertAfterWake()
     {
         if (DateTime.UtcNow < _writesSuspendedUntilUtc || !AnyControlActive())
             return;
 
-        if (_msi!.ReadFanMode() != MsiEc.FanModeAdvanced)
-        {
-            Log("Re-asserting fan control after wake");
-            foreach (var channel in ActiveChannels())
-            {
-                if (channel.ControlActive && channel.LastApplied is int duty)
-                    _msi.ApplyFlatSpeed(channel.Regs, duty);
-            }
-        }
+        _lastModeCheckUtc = DateTime.UtcNow;
+        VerifyModeStillOurs();
 
-        if (_boostActive && _snapshot is not null && !_msi.ReadCoolerBoost())
+        if (_boostActive && _boostBase is byte boostBase && !_msi!.ReadCoolerBoost())
         {
-            _msi.SetCoolerBoost(true, _snapshot.CoolerBoostBase);
+            _msi.SetCoolerBoost(true, boostBase);
             _lastBoostToggleUtc = DateTime.UtcNow;
         }
     }
@@ -292,7 +444,7 @@ public class MsiEcPlugin : IPlugin2
         {
             try
             {
-                if (_msi is not null && _snapshot is not null && AnyControlActive())
+                if (_msi is not null && AnyControlActive())
                 {
                     RestoreEverything();
                     Log("Restored factory fan configuration on close");
@@ -316,18 +468,24 @@ public class MsiEcPlugin : IPlugin2
             if (_msi is null || !_compatible)
                 return;
 
-            var duty = (int)Math.Round(Math.Clamp(value, 0f, 100f));
-            if ((channel.ControlActive && channel.LastApplied == duty && channel.PendingDuty is null)
-                || channel.PendingDuty == duty)
-                return;
+            // Quantize before anything else: a curve creeping 61→62→63 % must not
+            // become three EC transactions. The EC ramps ~1 %/s, so rounding to
+            // the configured step is inaudible.
+            var raw = Math.Clamp(value, 0f, 100f);
+            var duty = (int)(Math.Round(raw / _config.DutyStep) * _config.DutyStep);
+            duty = Math.Clamp(duty, 0, 100);
 
-            // Small nudges are coalesced (the EC ramps ~1 %/s, nothing is lost);
-            // during backoff/write-suspension the value is parked and flushed
-            // by Update() once access resumes.
-            var now = DateTime.UtcNow;
-            if (now < _suspendedUntilUtc || now < _writesSuspendedUntilUtc || !IsWriteEligible(channel, duty))
+            if (channel.ControlActive && channel.LastApplied == duty)
             {
-                channel.PendingDuty = duty;
+                channel.PendingDuty = null;
+                return;
+            }
+
+            var now = DateTime.UtcNow;
+            if (_snapshotPending || now < _suspendedUntilUtc || now < _writesSuspendedUntilUtc
+                || !IsWriteDue(channel, duty))
+            {
+                channel.PendingDuty = duty; // flushed by Update() when due
                 return;
             }
 
@@ -346,33 +504,44 @@ public class MsiEcPlugin : IPlugin2
         }
     }
 
-    private static bool IsWriteEligible(Channel channel, int duty) =>
-        !channel.ControlActive
-        || channel.LastApplied is not int last
-        || Math.Abs(duty - last) >= WriteCoalesceDelta
-        || (DateTime.UtcNow - channel.LastWriteUtc).TotalMilliseconds >= WriteCoalesceMs;
+    private bool IsWriteDue(Channel channel, int duty) =>
+        channel.LastApplied != duty
+        && (!channel.ControlActive
+            || (DateTime.UtcNow - channel.LastWriteUtc).TotalSeconds >= _config.MinWriteIntervalSeconds);
 
     private void ApplyDuty(Channel channel, int duty)
     {
-        _msi!.ApplyFlatSpeed(channel.Regs, duty);
+        if (!_modeKnownAdvanced)
+        {
+            _msi!.SetFanMode(MsiEc.FanModeAdvanced);
+            _modeKnownAdvanced = true;
+            _lastModeCheckUtc = DateTime.UtcNow;
+        }
+
+        var desired = MsiEc.BuildFlatTable(duty);
+        var written = _msi!.WriteCurveDelta(channel.Regs, desired, channel.LastWrittenCurve);
+        channel.LastWrittenCurve = desired;
+
         if (!channel.ControlActive)
             Log($"Taking over {channel.Name} fan control, duty {duty}%");
         channel.ControlActive = true;
         channel.LastApplied = duty;
         channel.PendingDuty = null;
         channel.LastWriteUtc = DateTime.UtcNow;
-        UpdateCoolerBoost();
+
+        if (written > 0)
+            UpdateCoolerBoost();
     }
 
     /// <summary>
     /// Cooler Boost bypasses the EC's ~1 %/s PWM ramp (max RPM in ~2 s), so it
-    /// backs any control asked for ≥ threshold duty. Released with wide
-    /// hysteresis (threshold − 10 %) and toggled at most once a minute — every
-    /// toggle is a write to a shared EC register and must stay rare.
+    /// backs any control asked for ≥ threshold duty. Off by default; when on,
+    /// it toggles at most once a minute with a wide hysteresis, because each
+    /// toggle is another write to a shared EC register.
     /// </summary>
     private void UpdateCoolerBoost()
     {
-        if (_msi is null || _snapshot is null || _boostAtDuty is < 1 or > 100)
+        if (_msi is null || _boostBase is not byte boostBase || _config.CoolerBoostAtDuty is < 1 or > 100)
             return;
 
         var now = DateTime.UtcNow;
@@ -380,18 +549,21 @@ public class MsiEcPlugin : IPlugin2
             return;
 
         var controlled = ActiveChannels().Where(c => c.ControlActive && c.LastApplied is not null).ToList();
-        var wantOn = controlled.Any(c => c.LastApplied >= _boostAtDuty);
-        var allBelowHysteresis = controlled.All(c => c.LastApplied < _boostAtDuty - BoostOffHysteresis);
+        var wantOn = controlled.Any(c => c.LastApplied >= _config.CoolerBoostAtDuty);
+        var allBelowHysteresis = controlled.All(c => c.LastApplied < _config.CoolerBoostAtDuty - BoostOffHysteresis);
 
         var toggleOn = wantOn && !_boostActive;
         var toggleOff = _boostActive && (allBelowHysteresis || controlled.Count == 0);
         if (!toggleOn && !toggleOff)
             return;
 
-        if ((now - _lastBoostToggleUtc).TotalMilliseconds < BoostMinToggleMs)
-            return; // defer; re-evaluated on the next duty change or update
+        // Boost that switches every minute is both annoying and extra EC writes:
+        // once engaged it stays on for a while before it may be released.
+        var sinceToggleMs = (now - _lastBoostToggleUtc).TotalMilliseconds;
+        if (sinceToggleMs < (toggleOff ? BoostMinOnMs : BoostMinToggleMs))
+            return; // defer; re-evaluated on the next duty change
 
-        _msi.SetCoolerBoost(toggleOn, _snapshot.CoolerBoostBase);
+        _msi.SetCoolerBoost(toggleOn, boostBase);
         _boostActive = toggleOn;
         _lastBoostToggleUtc = now;
         Log(toggleOn ? "Cooler Boost ON (instant max fan)" : "Cooler Boost OFF");
@@ -444,24 +616,29 @@ public class MsiEcPlugin : IPlugin2
         lock (_lock)
         {
             channel.PendingDuty = null;
-            if (!channel.ControlActive || _msi is null || _snapshot is null)
+            if (!channel.ControlActive || _msi is null)
                 return;
 
             try
             {
-                if (_boostActive)
+                if (_boostActive && _boostBase is byte boostBase)
                 {
-                    _msi.SetCoolerBoost(false, _snapshot.CoolerBoostBase);
+                    _msi.SetCoolerBoost(false, boostBase);
                     _boostActive = false;
                     Log("Cooler Boost OFF");
                 }
 
-                _msi.RestoreCurve(channel.Regs, CurveFor(channel));
+                if (channel.FactoryCurve is byte[] factory)
+                    _msi.RestoreCurve(channel.Regs, factory);
                 channel.ControlActive = false;
                 channel.LastApplied = null;
+                channel.LastWrittenCurve = null;
 
                 if (!AnyControlActive())
-                    _msi.RestoreMode(_snapshot.FanMode);
+                {
+                    _msi.SetFanMode(_factoryFanMode);
+                    _modeKnownAdvanced = _factoryFanMode == MsiEc.FanModeAdvanced;
+                }
 
                 Log($"{channel.Name} fan control released" + (AnyControlActive() ? "" : ", factory mode restored"));
             }
@@ -480,27 +657,25 @@ public class MsiEcPlugin : IPlugin2
 
     private void RestoreEverything()
     {
-        if (_boostActive)
+        if (_boostActive && _boostBase is byte boostBase)
         {
-            _msi!.SetCoolerBoost(false, _snapshot!.CoolerBoostBase);
+            _msi!.SetCoolerBoost(false, boostBase);
             _boostActive = false;
         }
 
         foreach (var channel in ActiveChannels())
         {
-            if (channel.ControlActive)
+            if (channel.ControlActive && channel.FactoryCurve is byte[] factory)
             {
-                _msi!.RestoreCurve(channel.Regs, CurveFor(channel));
+                _msi!.RestoreCurve(channel.Regs, factory);
                 channel.ControlActive = false;
                 channel.LastApplied = null;
+                channel.LastWrittenCurve = null;
             }
         }
 
-        _msi!.RestoreMode(_snapshot!.FanMode);
+        _msi!.SetFanMode(_factoryFanMode);
     }
-
-    private byte[] CurveFor(Channel channel) =>
-        channel.Regs.Key == "Gpu" ? _snapshot!.GpuCurve : _snapshot!.CpuCurve;
 
     private IEnumerable<Channel> ActiveChannels()
     {
@@ -521,7 +696,6 @@ public class MsiEcPlugin : IPlugin2
         _ec?.Dispose();
         _ec = null;
         _msi = null;
-        _snapshot = null;
         _compatible = false;
     }
 
@@ -533,6 +707,8 @@ public class MsiEcPlugin : IPlugin2
     {
         public MsiEc.FanRegs Regs { get; } = regs;
         public string Name { get; } = name;
+        public byte[]? FactoryCurve;
+        public byte[]? LastWrittenCurve;
         public float? Temp;
         public float? Percent;
         public float? Rpm;
@@ -550,14 +726,21 @@ public class MsiEcPlugin : IPlugin2
         public void Update() { }
     }
 
-    private sealed class FanControlSensor(MsiEcPlugin owner, Channel channel) : IPluginControlSensor2
+    /// <summary>Control without an EC RPM sensor to pair with (sensors disabled).</summary>
+    private class FanControlSensor(MsiEcPlugin owner, Channel channel) : IPluginControlSensor
     {
-        public string Id => $"MsiEc/{channel.Regs.Key}/Control";
-        public string Name => $"{channel.Name} Fan (MSI EC)";
-        public float? Value => owner.GetControlValue(channel);
-        public string PairedFanSensorId => $"MsiEc/{channel.Regs.Key}/FanRpm";
+        protected Channel Channel { get; } = channel;
+        public string Id => $"MsiEc/{Channel.Regs.Key}/Control";
+        public string Name => $"{Channel.Name} Fan (MSI EC)";
+        public float? Value => owner.GetControlValue(Channel);
         public void Update() { }
-        public void Set(float val) => owner.SetFan(channel, val);
-        public void Reset() => owner.ResetFan(channel);
+        public void Set(float val) => owner.SetFan(Channel, val);
+        public void Reset() => owner.ResetFan(Channel);
+    }
+
+    private sealed class PairedFanControlSensor(MsiEcPlugin owner, Channel channel)
+        : FanControlSensor(owner, channel), IPluginControlSensor2
+    {
+        public string PairedFanSensorId => $"MsiEc/{Channel.Regs.Key}/FanRpm";
     }
 }
